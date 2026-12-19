@@ -1,0 +1,165 @@
+const {
+  Alert,
+  DeliveryLog,
+  NotificationConfig,
+} = require("../models/notification");
+
+async function getOrCreateConfig() {
+  let config = await NotificationConfig.findOne();
+  if (!config) {
+    config = await NotificationConfig.create({});
+  }
+  return config;
+}
+
+// GET /api/notifications
+exports.getNotificationsState = async (req, res) => {
+  try {
+    const [alerts, logs, config] = await Promise.all([
+      Alert.find().sort({ createdAt: -1 }),
+      DeliveryLog.find().sort({ createdAt: -1 }),
+      getOrCreateConfig(),
+    ]);
+
+    res.status(200).json({ alerts, logs, config });
+  } catch (error) {
+    res.status(500).json({ message: "Failed to load notifications", error: error.message });
+  }
+};
+
+// POST /api/notifications/alerts
+exports.createAlert = async (req, res) => {
+  try {
+    const alert = await Alert.create({
+      title: req.body.title,
+      description: req.body.description,
+      channel: req.body.channel || "Gmail",
+      moduleTag: req.body.moduleTag || "System",
+      woredaTag: req.body.woredaTag || "South Wollo",
+      timeLabel: "Just now",
+      unread: true,
+      priority: Boolean(req.body.priority),
+    });
+    res.status(201).json({ alert });
+  } catch (error) {
+    res.status(500).json({ message: "Failed to create alert", error: error.message });
+  }
+};
+
+// PATCH /api/notifications/alerts/read-all
+exports.markAllRead = async (req, res) => {
+  try {
+    await Alert.updateMany({}, { $set: { unread: false } });
+    res.status(200).json({ message: "All alerts marked as read" });
+  } catch (error) {
+    res.status(500).json({ message: "Failed to mark alerts read", error: error.message });
+  }
+};
+
+// PATCH /api/notifications/alerts/:id/toggle-read
+exports.toggleAlertRead = async (req, res) => {
+  try {
+    const alert = await Alert.findById(req.params.id);
+    if (!alert) return res.status(404).json({ message: "Alert not found" });
+    alert.unread = !alert.unread;
+    await alert.save();
+    res.status(200).json({ alert });
+  } catch (error) {
+    res.status(500).json({ message: "Failed to update alert", error: error.message });
+  }
+};
+
+// DELETE /api/notifications/alerts/:id
+exports.deleteAlert = async (req, res) => {
+  try {
+    await Alert.findByIdAndDelete(req.params.id);
+    res.status(200).json({ message: "Alert deleted" });
+  } catch (error) {
+    res.status(500).json({ message: "Failed to delete alert", error: error.message });
+  }
+};
+
+// POST /api/notifications/broadcast
+exports.sendBroadcast = async (req, res) => {
+  try {
+    const {
+      subject,
+      announcement,
+      smsText,
+      channels = ["Gmail", "SMS", "Telegram"],
+      audience = "Upcoming Event Attendees",
+      recipients = 4250,
+    } = req.body;
+
+    const config = await getOrCreateConfig();
+    if (channels.includes("Gmail")) {
+      config.gmailSentToday += Number(recipients) || 1;
+    }
+    if (channels.includes("SMS")) {
+      config.sms.creditsRemaining = Math.max(
+        0,
+        config.sms.creditsRemaining - (Number(recipients) || 1)
+      );
+    }
+    await config.save();
+
+    const log = await DeliveryLog.create({
+      title: subject || "South Wollo Zone Broadcast",
+      timeLabel: "Just now",
+      channels,
+      audience,
+      recipients: Number(recipients) || 4250,
+      statusLabel: "Delivered",
+      rateLabel: "99.6%",
+      canRetry: false,
+    });
+
+    const alert = await Alert.create({
+      title: `Broadcast sent: ${subject || "Zone Announcement"}`,
+      description: smsText || announcement || "Multi-channel announcement dispatched.",
+      channel: channels[0] || "Gmail",
+      moduleTag: "Broadcast",
+      woredaTag: audience,
+      timeLabel: "Just now",
+      unread: false,
+      priority: false,
+    });
+
+    res.status(201).json({ log, alert, config });
+  } catch (error) {
+    res.status(500).json({ message: "Failed to send broadcast", error: error.message });
+  }
+};
+
+// PUT /api/notifications/config
+exports.updateConfig = async (req, res) => {
+  try {
+    const config = await getOrCreateConfig();
+    const { gmail, sms, telegram, triggers } = req.body;
+
+    if (gmail) config.gmail = { ...config.gmail.toObject(), ...gmail };
+    if (sms) config.sms = { ...config.sms.toObject(), ...sms };
+    if (telegram) config.telegram = { ...config.telegram.toObject(), ...telegram };
+    if (triggers) config.triggers = { ...config.triggers.toObject(), ...triggers };
+
+    await config.save();
+    res.status(200).json({ config });
+  } catch (error) {
+    res.status(500).json({ message: "Failed to save channel settings", error: error.message });
+  }
+};
+
+// PATCH /api/notifications/logs/:id/retry
+exports.retryLog = async (req, res) => {
+  try {
+    const updated = await DeliveryLog.findByIdAndUpdate(
+      req.params.id,
+      { statusLabel: "Delivered", rateLabel: "100%", canRetry: false },
+      { new: true }
+    );
+    if (!updated) return res.status(404).json({ message: "Delivery log not found" });
+    res.status(200).json({ log: updated });
+  } catch (error) {
+    res.status(500).json({ message: "Failed to retry delivery", error: error.message });
+  }
+};
